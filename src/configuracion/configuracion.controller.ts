@@ -78,7 +78,11 @@ export class ConfiguracionController {
   @Permissions('escritura:configuracion')
   @ApiOperation({ summary: 'Cargar certificado y clave privada ARCA' })
   guardarCredenciales(@Body() dto: GuardarCredencialesArcaDto, @Request() req) {
-    return this.configuracionService.guardarCredenciales(req.user.idEmpresa, dto);
+    return this.configuracionService.guardarCredenciales(
+      req.user.idEmpresa,
+      dto,
+      req.user?.email ?? req.user?.id,
+    );
   }
 
   @Post('arca/probar')

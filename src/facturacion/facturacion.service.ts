@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
   ConflictException,
@@ -15,7 +16,13 @@ import { PuntoVenta } from '../entities/punto-venta.entity';
 import { Empresa } from '../entities/empresa.entity';
 import { MovimientoProducto } from '../entities/movimiento-producto.entity';
 import { EstadoMovimiento } from '../entities/movimiento.types';
-import { decryptSecret } from '../common/crypto.util';
+import {
+  SecretKeyring,
+  decryptSecret,
+  loadSecretKeyring,
+  readSecret,
+} from '../common/crypto.util';
+import { estadoCredencial } from '../common/arca-cert.util';
 import { TicketAccesoService } from './ticket-acceso.service';
 import { PdfFacturaService } from './pdf.service';
 import { SpacesService } from '../spaces/spaces.service';
@@ -80,6 +87,10 @@ export interface DesgloseIva {
 
 @Injectable()
 export class FacturacionService {
+  private readonly logger = new Logger(FacturacionService.name);
+  /** Evita repetir el aviso de vencimiento en cada emisión. */
+  private readonly vencimientosAvisados = new Set<number>();
+
   constructor(
     @InjectRepository(Venta) private ventaRepository: Repository<Venta>,
     @InjectRepository(Comprobante) private comprobanteRepository: Repository<Comprobante>,
@@ -214,24 +225,46 @@ export class FacturacionService {
     }
 
     const entorno = (dto?.entorno || this.configService.get<string>('ARCA_ENTORNO') || EntornoArca.HOMOLOGACION) as EntornoArca;
-    const credencial = await this.credencialesRepository.findOne({
-      where: { idEmpresa, entorno, activo: true },
-      order: { id: 'DESC' },
-    });
+    const credencial = await this.credencialesRepository
+      .createQueryBuilder('cred')
+      .addSelect(['cred.certificado', 'cred.clavePrivadaCifrada'])
+      .where('cred.idEmpresa = :idEmpresa', { idEmpresa })
+      .andWhere('cred.entorno = :entorno', { entorno })
+      .andWhere('cred.activo = true')
+      .orderBy('cred.id', 'DESC')
+      .getOne();
     if (!credencial) {
       throw new BadRequestException(`No hay credenciales ARCA cargadas para el entorno ${entorno}`);
     }
+    // No bloqueamos localmente por la fecha: si ARCA acepta el certificado,
+    // la operación sigue. Solo dejamos un aviso para diagnóstico.
+    if (
+      estadoCredencial(credencial.vencimiento) === 'vencido' &&
+      !this.vencimientosAvisados.has(credencial.id)
+    ) {
+      this.vencimientosAvisados.add(credencial.id);
+      this.logger.warn(
+        `El certificado ARCA de empresa=${idEmpresa} entorno=${entorno} figura vencido ` +
+          `desde ${credencial.vencimiento}. Si ARCA rechaza la emisión, hay que cargar uno nuevo.`,
+      );
+    }
 
-    const masterKey = this.configService.get<string>('ARCA_MASTER_KEY');
-    if (!masterKey) throw new BadRequestException('Falta ARCA_MASTER_KEY en la configuración del servidor');
-    const clavePrivada = decryptSecret(credencial.clavePrivadaCifrada, masterKey);
+    let keyring: SecretKeyring;
+    try {
+      keyring = loadSecretKeyring((name) => this.configService.get<string>(name));
+    } catch (e) {
+      throw new BadRequestException(e.message);
+    }
+    const clavePrivada = decryptSecret(credencial.clavePrivadaCifrada, keyring);
+    const certificado = readSecret(credencial.certificado, keyring);
 
     const ta = await this.ticketAccesoService.obtenerTicket(
       idEmpresa,
       entorno,
       cuit,
-      credencial.certificado,
+      certificado,
       clavePrivada,
+      credencial.vencimiento,
     );
     const auth = { token: ta.token, sign: ta.sign, cuit };
 

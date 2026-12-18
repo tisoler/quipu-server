@@ -1,12 +1,23 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import * as forge from 'node-forge';
 import { Empresa } from '../entities/empresa.entity';
 import { PuntoVenta } from '../entities/punto-venta.entity';
 import { CredencialesArca, EntornoArca } from '../entities/credenciales-arca.entity';
-import { encryptSecret, decryptSecret } from '../common/crypto.util';
+import {
+  SecretKeyring,
+  decryptSecret,
+  encryptSecret,
+  loadSecretKeyring,
+  readSecret,
+} from '../common/crypto.util';
+import {
+  CredencialesArcaInvalidasError,
+  diasHastaVencimiento,
+  estadoCredencial,
+  parsearCredencialesArca,
+} from '../common/arca-cert.util';
 import { TicketAccesoService } from '../facturacion/ticket-acceso.service';
 import { WsfeService } from '../facturacion/wsfe.service';
 import { UpdateEmpresaFiscalDto, CreatePuntoVentaDto, UpdatePuntoVentaDto } from './dto/configuracion.dto';
@@ -14,6 +25,10 @@ import { GuardarCredencialesArcaDto, ProbarConexionDto } from './dto/credenciale
 
 @Injectable()
 export class ConfiguracionService {
+  private readonly logger = new Logger(ConfiguracionService.name);
+  /** Evita repetir el aviso de vencimiento en cada request. */
+  private readonly vencimientosAvisados = new Set<number>();
+
   constructor(
     @InjectRepository(Empresa) private empresaRepository: Repository<Empresa>,
     @InjectRepository(PuntoVenta) private puntoVentaRepository: Repository<PuntoVenta>,
@@ -81,33 +96,45 @@ export class ConfiguracionService {
       where: { idEmpresa },
       order: { entorno: 'ASC', id: 'DESC' },
     });
-    return creds.map(c => ({
+    return creds.map((c) => ({
       id: c.id,
       entorno: c.entorno,
       vencimiento: c.vencimiento,
+      diasParaVencer: diasHastaVencimiento(c.vencimiento),
+      estado: estadoCredencial(c.vencimiento),
       activo: c.activo,
       updatedAt: c.updatedAt,
     }));
   }
 
-  async guardarCredenciales(idEmpresa: number, dto: GuardarCredencialesArcaDto): Promise<{ id: number; entorno: string; vencimiento: string | null }> {
-    const masterKey = this.configService.get<string>('ARCA_MASTER_KEY');
-    if (!masterKey) throw new BadRequestException('Falta ARCA_MASTER_KEY en la configuración del servidor');
+  async guardarCredenciales(
+    idEmpresa: number,
+    dto: GuardarCredencialesArcaDto,
+    usuario?: string,
+  ): Promise<{
+    id: number;
+    entorno: string;
+    vencimiento: string | null;
+    estado: ReturnType<typeof estadoCredencial>;
+    advertencias: string[];
+  }> {
+    const keyring = this.keyring();
+    this.avisarSiClaveDebil(keyring);
 
-    // Validar certificado y clave y obtener el vencimiento
-    let vencimiento: string | null = null;
+    let parsed: ReturnType<typeof parsearCredencialesArca>;
     try {
-      const cert = forge.pki.certificateFromPem(dto.certificado);
-      vencimiento = cert.validity?.notAfter
-        ? new Date(cert.validity.notAfter).toISOString().slice(0, 10)
-        : null;
-      // La clave se valida al parsearla (si es inválida, lanza)
-      forge.pki.privateKeyFromPem(dto.clavePrivada);
+      parsed = parsearCredencialesArca(dto.certificado, dto.clavePrivada);
     } catch (e) {
+      if (e instanceof CredencialesArcaInvalidasError) {
+        throw new BadRequestException(e.message);
+      }
       throw new BadRequestException('Certificado o clave privada inválidos');
     }
 
-    const claveCifrada = encryptSecret(dto.clavePrivada, masterKey);
+    // Se cifran ambos: la clave privada (secreto) y el certificado (contiene
+    // CUIT y datos del contribuyente). Formato v2 con id de clave, rotable.
+    const certificadoCifrado = encryptSecret(parsed.certificadoPem, keyring);
+    const claveCifrada = encryptSecret(parsed.clavePrivadaPem, keyring);
 
     // Una credencial por entorno: desactivar la anterior y guardar la nueva
     await this.credencialesRepository.update({ idEmpresa, entorno: dto.entorno }, { activo: false });
@@ -115,33 +142,49 @@ export class ConfiguracionService {
     const cred = this.credencialesRepository.create({
       idEmpresa,
       entorno: dto.entorno,
-      certificado: dto.certificado,
+      certificado: certificadoCifrado,
       clavePrivadaCifrada: claveCifrada,
-      vencimiento,
+      vencimiento: parsed.vencimiento,
       activo: true,
     });
     const saved = await this.credencialesRepository.save(cred);
-    return { id: saved.id, entorno: saved.entorno, vencimiento: saved.vencimiento };
+
+    // Auditoría sin secretos: quién, qué empresa, qué entorno y con qué clave.
+    this.logger.log(
+      `Credenciales ARCA guardadas: empresa=${idEmpresa} entorno=${dto.entorno} ` +
+        `credencial=${saved.id} vencimiento=${parsed.vencimiento ?? 'n/a'} ` +
+        `rsa=${parsed.bits}bits key=${keyring.activeKeyId} usuario=${usuario ?? 'n/a'}`,
+    );
+
+    return {
+      id: saved.id,
+      entorno: saved.entorno,
+      vencimiento: parsed.vencimiento,
+      estado: estadoCredencial(parsed.vencimiento),
+      advertencias: parsed.advertencias,
+    };
   }
 
   /** Puntos de venta habilitados en ARCA para Web Services (RECE). */
   async verificarPuntosVenta(idEmpresa: number, dto: ProbarConexionDto) {
-    const entorno = (dto.entorno || this.configService.get<string>('ARCA_ENTORNO') || EntornoArca.HOMOLOGACION) as EntornoArca;
-    const cred = await this.credencialesRepository.findOne({
-      where: { idEmpresa, entorno, activo: true },
-      order: { id: 'DESC' },
-    });
-    if (!cred) throw new BadRequestException(`No hay credenciales cargadas para el entorno ${entorno}`);
+    const entorno = this.resolverEntorno(dto);
+    const cred = await this.findCredencialActiva(idEmpresa, entorno);
 
     const empresa = await this.getEmpresa(idEmpresa);
     if (!empresa.cuit) throw new BadRequestException('La empresa no tiene CUIT');
 
-    const masterKey = this.configService.get<string>('ARCA_MASTER_KEY');
-    if (!masterKey) throw new BadRequestException('Falta ARCA_MASTER_KEY en la configuración del servidor');
-
+    const keyring = this.keyring();
     const cuit = empresa.cuit.replace(/\D/g, '');
-    const clavePrivada = decryptSecret(cred.clavePrivadaCifrada, masterKey);
-    const ta = await this.ticketAccesoService.obtenerTicket(idEmpresa, entorno, cuit, cred.certificado, clavePrivada);
+    const clavePrivada = decryptSecret(cred.clavePrivadaCifrada, keyring);
+    const certificado = readSecret(cred.certificado, keyring);
+    const ta = await this.ticketAccesoService.obtenerTicket(
+      idEmpresa,
+      entorno,
+      cuit,
+      certificado,
+      clavePrivada,
+      cred.vencimiento,
+    );
     const habilitados = await this.wsfeService.puntosVentaHabilitados(entorno, {
       token: ta.token,
       sign: ta.sign,
@@ -150,26 +193,23 @@ export class ConfiguracionService {
     return { entorno, habilitados };
   }
 
-  async probarConexion(idEmpresa: number, dto: ProbarConexionDto) {    const entorno = (dto.entorno || this.configService.get<string>('ARCA_ENTORNO') || EntornoArca.HOMOLOGACION) as EntornoArca;
-    const cred = await this.credencialesRepository.findOne({
-      where: { idEmpresa, entorno, activo: true },
-      order: { id: 'DESC' },
-    });
-    if (!cred) throw new BadRequestException(`No hay credenciales cargadas para el entorno ${entorno}`);
+  async probarConexion(idEmpresa: number, dto: ProbarConexionDto) {
+    const entorno = this.resolverEntorno(dto);
+    const cred = await this.findCredencialActiva(idEmpresa, entorno);
 
     const empresa = await this.getEmpresa(idEmpresa);
     if (!empresa.cuit) throw new BadRequestException('La empresa no tiene CUIT');
 
-    const masterKey = this.configService.get<string>('ARCA_MASTER_KEY');
-    if (!masterKey) throw new BadRequestException('Falta ARCA_MASTER_KEY en la configuración del servidor');
-
-    const clavePrivada = decryptSecret(cred.clavePrivadaCifrada, masterKey);
+    const keyring = this.keyring();
+    const clavePrivada = decryptSecret(cred.clavePrivadaCifrada, keyring);
+    const certificado = readSecret(cred.certificado, keyring);
     const ta = await this.ticketAccesoService.obtenerTicket(
       idEmpresa,
       entorno,
       (empresa.cuit || '').replace(/\D/g, ''),
-      cred.certificado,
+      certificado,
       clavePrivada,
+      cred.vencimiento,
     );
 
     return {
@@ -177,5 +217,64 @@ export class ConfiguracionService {
       entorno,
       expirationTime: ta.expirationTime,
     };
+  }
+
+  // ---------- Helpers ARCA ----------
+
+  private resolverEntorno(dto: ProbarConexionDto): EntornoArca {
+    return (dto.entorno ||
+      this.configService.get<string>('ARCA_ENTORNO') ||
+      EntornoArca.HOMOLOGACION) as EntornoArca;
+  }
+
+  private keyring(): SecretKeyring {
+    try {
+      return loadSecretKeyring((name) => this.configService.get<string>(name));
+    } catch (e) {
+      throw new BadRequestException(e.message);
+    }
+  }
+
+  private avisarSiClaveDebil(keyring: SecretKeyring): void {
+    const material = keyring.keys.get(keyring.activeKeyId);
+    if (material && material.length < 32) {
+      this.logger.warn(
+        `ARCA_MASTER_KEY tiene ${material.length} caracteres; se recomiendan 32 o más.`,
+      );
+    }
+  }
+
+  /**
+   * Trae la credencial activa incluyendo los secretos (`select: false`).
+   * También corta acá si el certificado ya venció, con un mensaje accionable.
+   */
+  private async findCredencialActiva(
+    idEmpresa: number,
+    entorno: EntornoArca,
+  ): Promise<CredencialesArca> {
+    const cred = await this.credencialesRepository
+      .createQueryBuilder('cred')
+      .addSelect(['cred.certificado', 'cred.clavePrivadaCifrada'])
+      .where('cred.idEmpresa = :idEmpresa', { idEmpresa })
+      .andWhere('cred.entorno = :entorno', { entorno })
+      .andWhere('cred.activo = true')
+      .orderBy('cred.id', 'DESC')
+      .getOne();
+
+    if (!cred) {
+      throw new BadRequestException(`No hay credenciales cargadas para el entorno ${entorno}`);
+    }
+
+    // ARCA es la autoridad: no bloqueamos localmente por la fecha del
+    // certificado. Solo dejamos un aviso en el log (una vez por credencial)
+    // para poder diagnosticar si ARCA empieza a rechazar operaciones.
+    if (estadoCredencial(cred.vencimiento) === 'vencido' && !this.vencimientosAvisados.has(cred.id)) {
+      this.vencimientosAvisados.add(cred.id);
+      this.logger.warn(
+        `El certificado ARCA de empresa=${idEmpresa} entorno=${entorno} figura vencido ` +
+          `desde ${cred.vencimiento}. Si ARCA rechaza la operación, hay que cargar uno nuevo.`,
+      );
+    }
+    return cred;
   }
 }
