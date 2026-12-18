@@ -21,10 +21,13 @@ export class CredencialesArca {
   @Column({ type: 'varchar', length: 20 })
   entorno: EntornoArca;
 
-  @Column({ type: 'text' })
+  // Secretos: `select: false` evita que se carguen por accidente en consultas
+  // normales (y que se serialicen en respuestas). Para usarlos hay que pedirlos
+  // explícitamente con `addSelect` en un QueryBuilder.
+  @Column({ type: 'text', select: false })
   certificado: string;
 
-  @Column({ name: 'clave_privada_cifrada', type: 'text' })
+  @Column({ name: 'clave_privada_cifrada', type: 'text', select: false })
   clavePrivadaCifrada: string;
 
   @Column({ type: 'date', nullable: true })
