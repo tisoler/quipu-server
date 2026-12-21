@@ -17,11 +17,12 @@ export class SpacesService {
   private readonly publicBaseUrl: string;
 
   constructor(config: ConfigService) {
-    const endpoint = config.get<string>('DO_SPACES_ENDPOINT');
-    const region = config.get<string>('DO_SPACES_REGION', 'nyc3');
-    const key = config.get<string>('DO_SPACES_KEY');
-    const secret = config.get<string>('DO_SPACES_SECRET');
-    this.bucket = config.get<string>('DO_SPACES_BUCKET');
+    const leer = (nombre: string): string => (config.get<string>(nombre) || '').trim();
+    const endpoint = leer('DO_SPACES_ENDPOINT');
+    const region = leer('DO_SPACES_REGION') || 'nyc3';
+    const key = leer('DO_SPACES_KEY');
+    const secret = leer('DO_SPACES_SECRET');
+    this.bucket = leer('DO_SPACES_BUCKET');
 
     if (endpoint && key && secret && this.bucket) {
       this.client = new S3Client({
@@ -37,9 +38,12 @@ export class SpacesService {
       this.client = null;
     }
 
-    this.publicBaseUrl =
-      config.get<string>('DO_SPACES_PUBLIC_URL') ??
-      `https://${this.bucket}.${region}.digitaloceanspaces.com`;
+    // Docker Compose pasa las variables opcionales como "" y ?? no hace
+    // fallback para strings vacíos: normalizamos y recién ahí aplicamos default.
+    const publicUrl = leer('DO_SPACES_PUBLIC_URL');
+    this.publicBaseUrl = (
+      publicUrl || `https://${this.bucket}.${region}.digitaloceanspaces.com`
+    ).replace(/\/+$/, '');
   }
 
   /** Sube el PDF de una factura con ACL público y devuelve la URL pública. */
@@ -50,15 +54,23 @@ export class SpacesService {
       );
     }
     const key = `${PREFIJO_FACTURAS}${idEmpresa}/${nombreArchivo}`;
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: buffer,
-        ContentType: 'application/pdf',
-        ACL: 'public-read',
-      }),
-    );
+    try {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: buffer,
+          ContentType: 'application/pdf',
+          ACL: 'public-read',
+        }),
+      );
+    } catch (err: any) {
+      const code = err?.Code || err?.code || err?.name || 'error desconocido';
+      this.logger.error(`No se pudo publicar el PDF en Spaces (${key}): ${code}`, err?.stack);
+      throw new BadRequestException(
+        `No se pudo publicar el PDF para compartir (${code})`,
+      );
+    }
     this.logger.log(`PDF publicado: ${key}`);
     return `${this.publicBaseUrl}/${key}`;
   }
